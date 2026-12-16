@@ -131,13 +131,22 @@ _download_to() {
 # === FUNCIÓN: clonar repositorio en un directorio (sin fallar si ya existe) ===
 _clone_repo_into() {
     local _url="$1" _dest="$2" _ref="${3:-}" _tmp
-    local -a _args=(git clone --depth=1)
-    if [[ -n "$_ref" ]]; then
-        _args+=(--branch "$_ref")
+    if [[ -e "$_dest" && -n "$(ls -A "$_dest" 2>/dev/null)" && "$noconfirm" != true ]]; then
+        error "El destino $_dest no está vacío (use --noconfirm para mezclar/sobrescribir)."
     fi
     _tmp="$(mktemp -d)"
-    _args+=("$_url" "$_tmp/repo")
-    "${_args[@]}" >/dev/null 2>&1 || { rm -rf "$_tmp"; return 1; }
+    if ! git clone --depth=1 "$_url" "$_tmp/repo" >/dev/null 2>&1; then
+        rm -rf "$_tmp"
+        return 1
+    fi
+    if [[ -n "$_ref" ]]; then
+        # fetch+checkout admite ramas, tags y refs que --branch no resuelve
+        if ! git -C "$_tmp/repo" fetch --depth=1 origin "$_ref" >/dev/null 2>&1 \
+            || ! git -C "$_tmp/repo" checkout -q FETCH_HEAD >/dev/null 2>&1; then
+            rm -rf "$_tmp"
+            return 1
+        fi
+    fi
     mkdir -p "$_dest"
     cp -a "$_tmp/repo/." "$_dest/"
     rm -rf "$_tmp"
@@ -200,6 +209,8 @@ fi
 
 # Cambiar al directorio especificado
 cd "$workdir"
+# Normalizar la ruta: se usa como prefijo para los artefactos generados
+workdir="$PWD"
 
 # Directorios de trabajo (relativos al directorio de trabajo)
 SRCDIR="$PWD/src"
@@ -440,10 +451,17 @@ nhopkg_load_libs() {
     if [[ -f "$_conf" ]]; then
         source "$_conf" >/dev/null 2>&1 || true
     fi
-    _lib="${NHOPKG_LIB:-/usr/lib/nhopkg/libnhopkg}"
-    if [[ ! -f "$_lib" && -f "$SCRIPT_DIR/lib/nhopkg/libnhopkg" ]]; then
-        _lib="$SCRIPT_DIR/lib/nhopkg/libnhopkg"
-    fi
+    local -a _candidates=(
+        "${NHOPKG_LIB:-}"
+        /usr/lib/nhopkg/libnhopkg
+        "$SCRIPT_DIR/lib/nhopkg/libnhopkg"
+        "$SCRIPT_DIR/../neonatox-nhopkg/builddir/src/libnhopkg"
+    )
+    local _c
+    _lib=""
+    for _c in "${_candidates[@]}"; do
+        [[ -n "$_c" && -f "$_c" ]] && { _lib="$_c"; break; }
+    done
     if [[ ! -f "$_lib" ]]; then
         eval "$_saved_opts"
         return 1
@@ -533,11 +551,12 @@ resolve_dependencies() {
         ORCASEPACKAGES=()
         DCASEPACKAGES=()
         _nhopkg_save_dep_queues() {
-            local _q
+            local _rc=$? _q
             : > "$_outdir/required"
             : > "$_outdir/optional"
             for _q in "${RCASEPACKAGES[@]}"; do echo "$_q" >> "$_outdir/required"; done
             for _q in "${ORCASEPACKAGES[@]}"; do echo "$_q" >> "$_outdir/optional"; done
+            (( _rc != 0 )) && printf '%s\n' "$_rc" > "$_outdir/unresolved"
             rm -rf "${NHOPKG_TMPDIR}"
         }
         trap _nhopkg_save_dep_queues EXIT
@@ -549,8 +568,10 @@ resolve_dependencies() {
     _rc=$?
     rm -f "$_depnhoid"
     if (( _rc != 0 )); then
+        local _reason=""
+        [[ -f "$_outdir/unresolved" ]] && _reason=" (no encontrada en NHOPKG_ACTIVE_REPOS=${NHOPKG_ACTIVE_REPOS:-core extra multilib})"
         rm -rf "$_outdir"
-        error "No se pudieron resolver todas las dependencias."
+        error "No se pudieron resolver todas las dependencias${_reason}."
     fi
     local -a _need=() _opt=() _names=()
     mapfile -t _need < "$_outdir/required"
@@ -671,7 +692,7 @@ make_nho_package() {
         rm -rf "$_tmp"
         error "No se pudo comprimir el contenido del paquete $_pkg para .nho."
     fi
-    _sha="$(cd "$_tmp" && sha256sum data.tar.zst)"
+    _sha="$(sha256sum "$_tmp/data.tar.zst" | awk '{print $1}')"
 
     # Generar el nhoid binario
     _lic="$(_join_nonempty "${M_LICENSE[@]}")"
@@ -681,7 +702,7 @@ make_nho_package() {
         for _g in "${M_GROUPS[@]}"; do
             [[ -n "$_g" ]] && printf '# Group:\t%s\n' "$_g"
         done
-        printf '# Repository:\textra\n'
+        printf '# Repository:\t%s\n' "${NHOPKG_REPO:-extra}"
         printf '# Arch:\t%s\n' "$_arch_pkg"
         printf '# OS:\t%s\n' "$_os"
         printf '# Installed-Size:\t%s KB\n' "$_size_kb"

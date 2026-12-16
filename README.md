@@ -7,7 +7,7 @@ neonatox makepkg
 
 **Versión:** n2026 (o la versión de nhopkg si se ejecuta dentro de nhopkg)
 
-**Descripción:** Una herramienta bash pura para construir paquetes a partir de archivos PKGBUILD, imitando el comportamiento de makepkg de Arch Linux. Utiliza nhopkg para manejar dependencias y procesos de construcción. Soporta paquetes simples (no divididos) y está diseñado para ser ligero y compatible con entornos bash.
+**Descripción:** Una herramienta bash pura para construir paquetes a partir de archivos PKGBUILD, imitando el comportamiento de makepkg de Arch Linux. Utiliza nhopkg para manejar dependencias y procesos de construcción. Soporta paquetes simples y divididos (split), y está diseñado para ser ligero y compatible con entornos bash.
 
 **Autor:** Carlos Sanchez <cargabsj175@gmail.com>
 
@@ -23,7 +23,10 @@ Características
 *   Generación de metadatos (.PKGINFO, .BUILDINFO, .MTREE).
 *   Creación de paquetes .pkg.tar.zst (compatible con pacman).
 *   Soporte para arquitecturas específicas (x86\_64, aarch64).
-*   Generación de .SRCINFO para repositorios AUR-like.
+*   Generación de .SRCINFO para repositorios AUR-like (incluye paquetes divididos).
+*   Resolución e instalación de dependencias con nhopkg (`--nodeps`, `--noconfirm`).
+*   Creación opcional de paquetes binarios nhopkg `.nho` (`--nho`).
+*   Obtención remota de PKGBUILD (`--getpkgbuild URL|aur:<nombre>|git+URL`).
 *   Opciones para omitir verificaciones o no crear archivos de paquete.
 
 Requisitos
@@ -46,6 +49,10 @@ Ejecuta el script en un directorio que contenga un archivo PKGBUILD válido.
 *   `--noarchive`: No crea el archivo de paquete (.pkg.tar.zst).
 *   `--skipchecksums`: No verifica las sumas de comprobación de las fuentes descargadas.
 *   `--printsrcinfo`: Imprime el .SRCINFO generado y sale.
+*   `--nho`: Crea también un paquete binario nhopkg (`.nho`) por paquete.
+*   `--nodeps`: Omite la resolución e instalación de dependencias.
+*   `--noconfirm`: Instala dependencias faltantes sin preguntar y permite sobrescribir al obtener un PKGBUILD.
+*   `--getpkgbuild <src>`: Obtiene un PKGBUILD desde una URL http(s), `aur:<nombre>` o `git+URL` (acepta `#branch=<ref>` / `#tag=<ref>`).
 *   `-h, --help`: Muestra este mensaje de ayuda y sale.
 *   `-V, --version`: Muestra información de versión y sale.
 
@@ -60,10 +67,10 @@ Ejemplo de Flujo de Trabajo
 Limitaciones
 ------------
 
-*   Solo soporta PKGBUILD no divididos (una sola función package()).
-*   No maneja paquetes divididos (split packages) ni dependencias complejas sin nhopkg.
+*   La resolución de dependencias requiere las librerías de nhopkg (`NHOPKG_LIB` o instalación del sistema); si no están, se omite con un aviso.
+*   La generación de `.SRCINFO` ejecuta las funciones `package_*()` con comandos simulados: un PKGBUILD con efectos externos puede tener efectos secundarios.
 *   Requiere herramientas externas para ciertas compresiones (zstd, bsdtar).
-*   No instala paquetes; usa pacman o herramientas similares para eso.
+*   Instala dependencias con `nhopkg -R -S` (usa `sudo` si no se es root) cuando se confirma o con `--noconfirm`.
 
 Ejemplos de PKGBUILD Soportados
 -------------------------------
