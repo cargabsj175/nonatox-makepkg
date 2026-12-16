@@ -121,6 +121,17 @@ Aquí hay ejemplos de PKGBUILD que funcionan con esta herramienta:
     package() { ... }
     
 
+Pruebas
+-------
+
+Hay pruebas de humo que no requieren red, root ni nhopkg instalado:
+
+    bash tests/run.sh
+
+Verifican la sintaxis, la ayuda, la salida con `-D` relativo, paquetes split,
+`--getpkgbuild git+...#tag=...` y el mensaje de error cuando falta una dependencia.
+Las pruebas que necesitan `zstd` o `git` se omiten si la herramienta no está disponible.
+
 Contribuciones y Reportes de Errores
 ------------------------------------
 

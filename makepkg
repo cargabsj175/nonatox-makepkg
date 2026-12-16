@@ -342,9 +342,10 @@ _srcinfo_part_metadata() {
 # Generar .SRCINFO
 #####
 generate_srcinfo() {
+    [[ -n "${pkgver:-}" ]] && [[ -n "${pkgrel:-}" ]] || error "pkgver y pkgrel deben estar definidos."
 # Inicio del archivo .SRCINFO
     cat <<EOF
-pkgbase = ${pkgbase:-$pkgname}
+pkgbase = ${pkgbase:-${pkgname:-}}
 EOF
 	if [ -n "${pkgdesc+x}" ]; then
     cat <<EOF
@@ -355,9 +356,9 @@ EOF
 	pkgver = $pkgver
 	pkgrel = $pkgrel
 EOF
-	cat <<EOF
-	url = $url
-EOF
+	if [[ -n "${url:-}" ]]; then
+	printf '\turl = %s\n' "$url"
+	fi
 	print_array_field "	arch" "arch"
 	print_array_field "	groups" "groups"
 	if [ -n "${epoch+x}" ]; then
