@@ -3,9 +3,15 @@ set -euo pipefail
 
 # === Opciones de línea de comandos ===
 workdir="$PWD"
+dir_set=false
 printsrcinfo=false
 noarchive=false
 skipchecksums=false
+nhonho=false
+nodeps=false
+noconfirm=false
+getpkgbuild=""
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # === Si esta dentro de nhopkg usar la version de nhopkg ===
 if [ -z "${NHOPKG_VERSION+x}" ]; then
 	ver="n2026"
@@ -30,6 +36,7 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             workdir="$2"
+            dir_set=true
             shift 2
             ;;
         --noarchive)
@@ -43,6 +50,26 @@ while [[ $# -gt 0 ]]; do
         --printsrcinfo)
             printsrcinfo=true
             shift
+            ;;
+        --nho)
+            nhonho=true
+            shift
+            ;;
+        --nodeps)
+            nodeps=true
+            shift
+            ;;
+        --noconfirm)
+            noconfirm=true
+            shift
+            ;;
+        --getpkgbuild)
+            if [[ -z "${2:-}" ]]; then
+                echo "Error: $1 requiere un argumento." >&2
+                exit 1
+            fi
+            getpkgbuild="$2"
+            shift 2
             ;;
         -h|--help)
 			echo "$(basename $0) $ver (makepkg)"
@@ -58,6 +85,10 @@ while [[ $# -gt 0 ]]; do
 			echo "--noarchive      Do not create package archive"
 			echo "--skipchecksums  Do not verify downloaded source checksums"
 			echo "--printsrcinfo   Print the generated SRCINFO and exit"
+			echo "--nho            Also create nhopkg binary packages (.nho)"
+			echo "--nodeps         Do not resolve or install dependencies"
+			echo "--noconfirm      Install missing dependencies without asking"
+			echo "--getpkgbuild <src>  Fetch a PKGBUILD from URL, aur:<name> or git+URL"
 			exit 1
 			;;
 		-V|--version)
@@ -69,15 +100,6 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
-
-# Cambiar al directorio especificado
-cd "$workdir"
-
-# Directorios de trabajo (relativos al directorio de trabajo)
-SRCDIR="$PWD/src"
-BUILDDIR="$PWD/build"
-PKGDIR="$PWD/pkg"
-PKGEXT=".pkg.tar.zst"
 
 # Colores
 RED='\033[0;31m'
@@ -94,6 +116,97 @@ error() {
     exit 1
 }
 
+# === FUNCIÓN: descargar una URL a un archivo ===
+_download_to() {
+    local _url="$1" _dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -Lf -o "$_dest" "$_url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -O "$_dest" "$_url"
+    else
+        error "Necesitas curl o wget para descargar."
+    fi
+}
+
+# === FUNCIÓN: clonar repositorio en un directorio (sin fallar si ya existe) ===
+_clone_repo_into() {
+    local _url="$1" _dest="$2" _ref="${3:-}" _tmp
+    local -a _args=(git clone --depth=1)
+    if [[ -n "$_ref" ]]; then
+        _args+=(--branch "$_ref")
+    fi
+    _tmp="$(mktemp -d)"
+    _args+=("$_url" "$_tmp/repo")
+    "${_args[@]}" >/dev/null 2>&1 || { rm -rf "$_tmp"; return 1; }
+    mkdir -p "$_dest"
+    cp -a "$_tmp/repo/." "$_dest/"
+    rm -rf "$_tmp"
+}
+
+# === FUNCIÓN: obtener un PKGBUILD remoto (--getpkgbuild) ===
+fetch_pkgbuild() {
+    local _spec="$1"
+    case "$_spec" in
+        aur:*)
+            local _name="${_spec#aur:}"
+            [[ -n "$_name" ]] || error "--getpkgbuild aur: requiere un nombre de paquete."
+            if [[ "$dir_set" != true ]]; then
+                workdir="$PWD/$_name"
+            fi
+            log "Obteniendo PKGBUILD desde AUR: $_name"
+            _clone_repo_into "https://aur.archlinux.org/${_name}.git" "$workdir" \
+                || error "No se pudo clonar el paquete AUR '$_name'."
+            ;;
+        git+*)
+            local _url="${_spec#git+}" _frag="" _ref="" _repo_name
+            if [[ "$_url" == *#* ]]; then
+                _frag="${_url#*#}"
+                _url="${_url%%#*}"
+            fi
+            _repo_name="${_url##*/}"
+            _repo_name="${_repo_name%.git}"
+            if [[ "$dir_set" != true ]]; then
+                workdir="$PWD/$_repo_name"
+            fi
+            case "$_frag" in
+                branch=*) _ref="${_frag#branch=}" ;;
+                tag=*)    _ref="${_frag#tag=}" ;;
+            esac
+            log "Obteniendo PKGBUILD desde repositorio git: $_url"
+            _clone_repo_into "$_url" "$workdir" "$_ref" \
+                || error "No se pudo clonar el repositorio '$_url'."
+            ;;
+        http://*|https://*)
+            if [[ "$dir_set" != true ]]; then
+                workdir="$PWD"
+            fi
+            mkdir -p "$workdir"
+            if [[ -f "$workdir/PKGBUILD" && "$noconfirm" != true ]]; then
+                error "Ya existe $workdir/PKGBUILD (use --noconfirm para sobrescribirlo)."
+            fi
+            log "Descargando PKGBUILD: $_spec"
+            _download_to "$_spec" "$workdir/PKGBUILD" || error "No se pudo descargar $_spec."
+            ;;
+        *)
+            error "Origen no soportado para --getpkgbuild: $_spec (use URL http(s), aur:<nombre> o git+URL)."
+            ;;
+    esac
+    log "PKGBUILD disponible en: $workdir"
+}
+
+if [[ -n "$getpkgbuild" ]]; then
+    fetch_pkgbuild "$getpkgbuild"
+fi
+
+# Cambiar al directorio especificado
+cd "$workdir"
+
+# Directorios de trabajo (relativos al directorio de trabajo)
+SRCDIR="$PWD/src"
+BUILDDIR="$PWD/build"
+PKGDIR="$PWD/pkg"
+PKGEXT=".pkg.tar.zst"
+
 # Verificar PKGBUILD
 [[ -f PKGBUILD ]] || error "PKGBUILD not found."
 
@@ -109,38 +222,30 @@ OPTIONS=(strip docs !libtool !staticlibs emptydirs zipman purge debug lto)
 # Cargando PKGBUILD...
 source PKGBUILD
 
-SPLITPACKAGE=""
-# 1) Si hay función package() definida -> paquete simple
-if declare -f package >/dev/null 2>&1; then
-    SPLITPACKAGE=""
+# Lista de paquetes a construir (simple o split)
+PKG_PARTS=()
+if eval '[[ $(declare -p pkgname 2>/dev/null) =~ "declare -a" ]]'; then
+    PKG_PARTS=( "${pkgname[@]}" )
 else
-    # 2) Si hay funciones package_<name> ya declaradas -> tomar nombres
-    mapfile -t _pkgfuncs < <(declare -F | awk '{print $3}' | grep -E '^package_' || true)
-    if [[ ${#_pkgfuncs[@]} -gt 0 ]]; then
-        for f in "${_pkgfuncs[@]}"; do
-            SPLITPACKAGE+=" ${f#package_}"
-        done
-    else
-        # 3) Si pkgname es un array con más de 1 elemento -> split package
-        if eval '[[ $(declare -p pkgname 2>/dev/null) =~ "declare -a" ]]' && [[ "${#pkgname[@]}" -gt 1 ]]; then
-            for p in "${pkgname[@]}"; do
-                SPLITPACKAGE+=" $p"
-            done
-        else
-            # 4) Fallback: buscar literal "package_" en el PKGBUILD (por si usan defs textuales)
-            if grep -q -E '^[[:space:]]*package_[A-Za-z0-9_.-]*\(\)' PKGBUILD 2>/dev/null; then
-                mapfile -t _lines < <(grep -E '^[[:space:]]*package_[A-Za-z0-9_.-]*\(\)' PKGBUILD | sed -E 's/^[[:space:]]*package_([A-Za-z0-9_.-]*)\(\).*/\1/')
-                for p in "${_lines[@]}"; do
-                    SPLITPACKAGE+=" $p"
-                done
-            else
-                SPLITPACKAGE=""
-            fi
-        fi
-    fi
+    [[ -n "${pkgname:-}" ]] && PKG_PARTS=( "$pkgname" )
 fi
-# trim leading spaces
-SPLITPACKAGE="${SPLITPACKAGE#"${SPLITPACKAGE%%[![:space:]]*}"}"
+# Añadir nombres de funciones package_<nombre> que no estén en pkgname
+while IFS= read -r _f; do
+    [[ -z "$_f" ]] && continue
+    _n="${_f#package_}"
+    _found=false
+    for _p in "${PKG_PARTS[@]}"; do
+        if [[ "$_p" == "$_n" ]]; then _found=true; break; fi
+    done
+    if [[ "$_found" != true ]]; then
+        PKG_PARTS+=( "$_n" )
+    fi
+done < <(declare -F | awk '{print $3}' | grep -E '^package_' || true)
+unset _f _n _found _p 2>/dev/null || true
+SPLITPACKAGE=""
+if [[ "${#PKG_PARTS[@]}" -gt 1 ]]; then
+    SPLITPACKAGE="${PKG_PARTS[*]}"
+fi
 
 ##############################
 # Funciones para crear archivos de metadatos
@@ -157,6 +262,71 @@ SPLITPACKAGE="${SPLITPACKAGE#"${SPLITPACKAGE%%[![:space:]]*}"}"
             [[ -n "$val" ]] && echo "$field = $val"
         done
     }
+#############################################
+# Metadatos capturados de cada paquete
+#############################################
+reset_meta() {
+    M_PKGDESC=""
+    M_INSTALL=""
+    M_DEPENDS=(); M_OPTDEPENDS=(); M_PROVIDES=(); M_CONFLICTS=()
+    M_REPLACES=(); M_LICENSE=(); M_GROUPS=(); M_BACKUP=()
+}
+
+_metadata_dump() {
+    local _out="$1" _v _uv
+    : > "$_out"
+    for _v in pkgdesc depends optdepends provides conflicts replaces license groups backup install; do
+        _uv="M_${_v^^}"
+        if declare -p "$_v" >/dev/null 2>&1; then
+            declare -p "$_v" | sed -E "s/^(declare -[-a-zA-Z]+) ${_v}=/\\1 ${_uv}=/" >> "$_out"
+        else
+            case "$_v" in
+                pkgdesc|install) printf '%s=%q\n' "$_uv" "" >> "$_out" ;;
+                *) printf 'declare -a %s=()\n' "$_uv" >> "$_out" ;;
+            esac
+        fi
+    done
+}
+
+_join_nonempty() {
+    local _res="" _v
+    for _v in "$@"; do
+        [[ -n "$_v" ]] && _res+="${_res:+ }$_v"
+    done
+    printf '%s\n' "$_res"
+}
+
+_nhoid_header() {
+    printf '#%%NHO-0.5\n'
+    printf '# Package Maintainer:\t%s\n' "${packager:-$(whoami)}"
+    printf '\n'
+    printf '# Name:\t%s\n' "$1"
+    printf '# Version:\t%s\n' "$pkgver"
+    printf '# Release:\t%s\n' "$pkgrel"
+}
+
+#####
+# Ejecutar la función de una parte en sandbox y volcar sus metadatos (.SRCINFO)
+#####
+_srcinfo_part_metadata() {
+    local _sp="$1" _out="$2"
+    (
+        arch-meson() { :; }; cd() { :; }; cp() { :; }; cmake() { :; }
+        diff(){ :; }; find(){ :; }; file(){ :; }; install() { :; }
+        make() { :; }; meson() { :; }; mkdir() { :; }; mv() { :; }
+        ln() { :; }; patch(){ :; }; rm() { :; }; strip() { :; }
+        _install_component() { :; }; _pick() { :; }
+        pkgdir="/tmp/pkgdir"; srcdir="/tmp/srcdir"; _archive="/tmp/archive"
+        startdir="/tmp/startdir"; file="/tmp/file"; builddir="/tmp/builddir"
+        if declare -F "package_$_sp" >/dev/null 2>&1; then
+            "package_$_sp" 2>/dev/null || true
+        elif declare -F package >/dev/null 2>&1; then
+            pkgname="$_sp"
+            package 2>/dev/null || true
+        fi
+        _metadata_dump "$_out"
+    )
+}
 #####
 # Generar .SRCINFO
 #####
@@ -223,190 +393,26 @@ EOF
 ############################################################
 
 if [ "$SPLITPACKAGE" != "" ]; then
-	if [ -n "${pkgdesc+x}" ]; then
-	# Guardamos pkgdesc para que no se acumule
-	origdesc=$pkgdesc
-	fi
-	for package in $SPLITPACKAGE;do
-	echo "pkgname = $package"
-	
-	# Definimos la descripcion tanto si es pkgdesc o pkgdesc+
-	##########################################################
-	# Buscar asignación no acumulativa: pkgdesc=
-	func_block=$(awk "/^package_$package\(\) \{/,/^}/" PKGBUILD)
-	# Buscar asignación simple: pkgdesc=
-	if pkgdesc_line=$(echo "$func_block" | grep -E '^[[:space:]]*pkgdesc='); then
-		# Extraer el valor después del '=' y limpiar comillas
-		pkgdesc_value=$(echo "$pkgdesc_line" | sed -E "s/^[[:space:]]*pkgdesc=[\"']?//; s/[\"']?[[:space:]]*$//")
-		echo "	pkgdesc = ${pkgdesc_value:-$origdesc}"
-	else
-		pkgdesc_value=""
-		#echo "	pkgdesc = $origdesc"
-	fi
-
-	# Buscar asignación acumulativa: pkgdesc+=
-	if pkgdesc_plus_line=$(echo "$func_block" | grep -E '^[[:space:]]*pkgdesc\+='); then
-		# Extraer el valor después del '+=' y limpiar comillas
-		pkgdesc_plus_value=$(echo "$pkgdesc_plus_line" | sed -E "s/^[[:space:]]*pkgdesc\+=[\"']?//; s/[\"']?[[:space:]]*$//")
-		cpkgdesc=$origdesc$pkgdesc_plus_value
-		echo "	pkgdesc = ${cpkgdesc:-$origdesc}"
-	else
-		pkgdesc_plus_value=""
-		#echo "	pkgdesc = $origdesc"
-	fi
-
-	####
-	# Run function in sandbox
-	unset -v depends optdepends replaces conflicts provides install license
-	{
-		# comandos mas comunes
-		arch-meson() { :; };
-		cd() { :; };
-		cp() { :; };
-		cmake() { :; };
-		diff(){ :; };
-		find(){ :; };
-		file(){ :; };
-		install() { :; };
-		make() { :; };
-		meson() { :; };
-		mkdir() { :; };
-		mv() { :; };
-		ln() { :; };
-		patch(){ :; };
-		rm() { :; };
-		strip() { :; };
-		# funciones personalizadas
-		_install_component() { :; };
-		_pick() { :; }
-		
-		pkgdir="/tmp/pkgdir"; srcdir="/tmp/srcdir"; _archive="/tmp/archive"; startdir="/tmp/startdir"; file="/tmp/file"; builddir="/tmp/builddir"
-        
-        "package_$package" 2>/dev/null
-    }
-	####
-	# --------- get license ---------
-    readarray -t _new_lic < <(
-        "package_$package" 2>/dev/null
-        if declare -p license &>/dev/null 2>&1; then
-            printf '%s\n' "${license[@]}"
+    _origdesc="${pkgdesc:-}"
+    for package in $SPLITPACKAGE; do
+        echo "pkgname = $package"
+        _srcinfo_meta="$(mktemp)"
+        _srcinfo_part_metadata "$package" "$_srcinfo_meta"
+        reset_meta
+        source "$_srcinfo_meta"
+        rm -f "$_srcinfo_meta"
+        printf '\tpkgdesc = %s\n' "${M_PKGDESC:-$_origdesc}"
+        print_array_field $'\tlicense' "M_LICENSE"
+        if [[ -n "$M_INSTALL" ]]; then
+            print_array_field $'\tinstall' "M_INSTALL"
         fi
-    )
-    local_license=()
-    if [[ ${#_new_lic[@]} -gt 0 ]]; then
-        if [[ ${#_new_lic[@]} -eq 1 && -z "${_new_lic[0]}" ]]; then
-            local_license=()
-        else
-            local_license=( "${_new_lic[@]}" )
-        fi
-    fi
-    print_array_field "	license" "license"
-	
-	# --------- get install ---------
-    readarray -t _new_ins < <(
-        "package_$package" 2>/dev/null
-        if declare -p install &>/dev/null 2>&1; then
-            printf '%s\n' "${install[@]}"
-        fi
-    )
-    local_install=()
-    if [[ ${#_new_ins[@]} -gt 0 ]]; then
-        if [[ ${#_new_ins[@]} -eq 1 && -z "${_new_ins[0]}" ]]; then
-            local_install=()
-        else
-            local_install=( "${_new_ins[@]}" )
-        fi
-    fi
-    print_array_field "	install" "local_install"
-	
-	# --------- get depends ---------
-    readarray -t _new_deps < <(
-        "package_$package" 2>/dev/null
-        if declare -p depends &>/dev/null 2>&1; then
-            printf '%s\n' "${depends[@]}"
-        fi
-    )
-    local_depends=()
-    if [[ ${#_new_deps[@]} -gt 0 ]]; then
-        if [[ ${#_new_deps[@]} -eq 1 && -z "${_new_deps[0]}" ]]; then
-            local_depends=()
-        else
-            local_depends=( "${_new_deps[@]}" )
-        fi
-    fi
-    print_array_field "	depends" "local_depends"
-    
-    # --------- get optdepends ---------
-    readarray -t _new_odeps < <(
-        "package_$package" 2>/dev/null
-        if declare -p optdepends &>/dev/null 2>&1; then
-            printf '%s\n' "${optdepends[@]}"
-        fi
-    )
-    local_optdepends=()
-    if [[ ${#_new_odeps[@]} -gt 0 ]]; then
-        if [[ ${#_new_odeps[@]} -eq 1 && -z "${_new_odeps[0]}" ]]; then
-            local_optdepends=()
-        else
-            local_optdepends=( "${_new_odeps[@]}" )
-        fi
-    fi
-    print_array_field "	optdepends" "local_optdepends"
-    
-    # --------- get conflicts ---------
-    readarray -t _new_conf < <(
-        "package_$package" 2>/dev/null
-        if declare -p conflicts &>/dev/null 2>&1; then
-            printf '%s\n' "${conflicts[@]}"
-        fi
-    )
-    local_conflicts=()
-    if [[ ${#_new_conf[@]} -gt 0 ]]; then
-        if [[ ${#_new_conf[@]} -eq 1 && -z "${_new_conf[0]}" ]]; then
-            local_conflicts=()
-        else
-            local_conflicts=( "${_new_conf[@]}" )
-        fi
-    fi
-    print_array_field "	conflicts" "local_conflicts"
-    
-    # --------- get replaces ---------
-    readarray -t _new_reps < <(
-        "package_$package" 2>/dev/null
-        if declare -p replaces &>/dev/null 2>&1; then
-            printf '%s\n' "${replaces[@]}"
-        fi
-    )
-    local_replaces=()
-    if [[ ${#_new_reps[@]} -gt 0 ]]; then
-        if [[ ${#_new_reps[@]} -eq 1 && -z "${_new_reps[0]}" ]]; then
-            local_replaces=()
-        else
-            local_replaces=( "${_new_reps[@]}" )
-        fi
-    fi
-    print_array_field "	replaces" "local_replaces"
-    
-    # --------- get provides ---------
-    readarray -t _new_prov < <(
-        "package_$package" 2>/dev/null
-        if declare -p provides &>/dev/null 2>&1; then
-            printf '%s\n' "${provides[@]}"
-        fi
-    )
-    local_provides=()
-    if [[ ${#_new_prov[@]} -gt 0 ]]; then
-        if [[ ${#_new_prov[@]} -eq 1 && -z "${_new_prov[0]}" ]]; then
-            local_provides=()
-        else
-            local_provides=( "${_new_prov[@]}" )
-        fi
-    fi
-    print_array_field "	provides" "provides"
-    
-    ############
-	echo ""
-	done
+        print_array_field $'\tdepends' "M_DEPENDS"
+        print_array_field $'\toptdepends' "M_OPTDEPENDS"
+        print_array_field $'\tconflicts' "M_CONFLICTS"
+        print_array_field $'\treplaces' "M_REPLACES"
+        print_array_field $'\tprovides' "M_PROVIDES"
+        echo ""
+    done
 else
 	cat <<EOF
 pkgname = $pkgname
@@ -420,55 +426,348 @@ if [[ "$printsrcinfo" == true ]]; then
     exit 0
 fi
 
-#####
-# Generar .PKGINFO
-#####
-generate_pkginfo() {
-# Inicio del archivo .PKGINFO   
-	cat <<EOF
-# Generated by $(basename $0)
-pkgname = $pkgname
-pkgbase = ${pkgbase:-$pkgname}
-xdata = pkgtype=pkg
-pkgver = $pkgver-$pkgrel
-pkgdesc = $pkgdesc
-url = $url
-builddate = $BUILDDATE
-packager = ${packager:-$(echo "Unknow Packager")}
-size = $(echo $(du -sb "$PKGDIR" | cut -f1))
-arch = $CARCH
-EOF
-print_array_field "license" "license"
-print_array_field "depend" "depends"
-print_array_field "optdepend" "optdepends"
-print_array_field "makedepend" "makedepends"
-print_array_field "provides" "provides"
-print_array_field "conflicts" "conflicts"
-print_array_field "replaces" "replaces"
-# Fin del archivo .PKGINFO   
+#############################################
+# Resolución de dependencias (libs de nhopkg)
+#############################################
+NHOPKG_LIBS_LOADED=false
+
+nhopkg_load_libs() {
+    [[ "$NHOPKG_LIBS_LOADED" == true ]] && return 0
+    local _saved_opts _conf _lib _base _extra
+    _saved_opts="$(set +o)"
+    set +euo pipefail
+    _conf="${NHOPKG_CONF:-/etc/nhopkg/nhopkg.conf}"
+    if [[ -f "$_conf" ]]; then
+        source "$_conf" >/dev/null 2>&1 || true
+    fi
+    _lib="${NHOPKG_LIB:-/usr/lib/nhopkg/libnhopkg}"
+    if [[ ! -f "$_lib" && -f "$SCRIPT_DIR/lib/nhopkg/libnhopkg" ]]; then
+        _lib="$SCRIPT_DIR/lib/nhopkg/libnhopkg"
+    fi
+    if [[ ! -f "$_lib" ]]; then
+        eval "$_saved_opts"
+        return 1
+    fi
+    _base="${_lib%/*}"
+    NHOPKG_LIB="$_lib"
+    : "${NHOPKG_LOCALSTATEDIR:=/var/nhopkg}"
+    : "${NHOPKG_ACTIVE_REPOS:=core extra multilib}"
+    : "${NHOPKG_USE_BUSYBOX:=no}"
+    if ! source "$_lib" >/dev/null 2>&1; then
+        eval "$_saved_opts"
+        return 1
+    fi
+    for _extra in libnhoid libnhopkg_udepsys libnhopkg_download; do
+        if [[ -f "$_base/$_extra" ]]; then
+            source "$_base/$_extra" >/dev/null 2>&1 || true
+        fi
+    done
+    NHOPKG_LIBS_LOADED=true
+    eval "$_saved_opts"
+    return 0
 }
-#####
-# Generar .BUILDINFO
-#####
-generate_pkgbuild() {
-# Inicio del archivo .BUILDINFO   
-	cat  <<EOF
-format = 2
-pkgname = $pkgname
-pkgbase = ${pkgbase:-$pkgname}
-pkgver = $pkgver-$pkgrel
-pkgarch = $CARCH
-pkgbuild_sha256sum = $PKGBUILDSHA256
-packager = ${packager:-$(whoami)}
-builddate = $BUILDDATE
-builddir = $workdir
-startdir = $workdir
-buildtool = $(basename $0)
-buildtoolver = $ver
-EOF
-print_array_field "buildenv" "BUILDENV"
-print_array_field "options" "OPTIONS"
-# Fin del archivo .BUILDINFO   
+
+write_dep_nhoid() {
+    local _file="$1"
+    local _srcname="${pkgbase:-${PKG_PARTS[0]:-${pkgname:-pkg}}}"
+    local _deps="" _mdeps="" _odeps="" _x
+    local -a _items=()
+    if declare -p depends >/dev/null 2>&1; then
+        _deps="$(_join_nonempty "${depends[@]}")"
+    fi
+    if declare -p makedepends >/dev/null 2>&1; then
+        _mdeps="$(_join_nonempty "${makedepends[@]}")"
+    fi
+    if declare -p optdepends >/dev/null 2>&1; then
+        for _x in "${optdepends[@]}"; do
+            _items+=("${_x%%:*}")
+        done
+        _odeps="$(_join_nonempty "${_items[@]}")"
+    fi
+    {
+        _nhoid_header "$_srcname"
+        [[ -n "$_mdeps" ]] && printf '# BuildDep:\t%s\n' "$_mdeps"
+        [[ -n "$_deps" ]] && printf '# Dep(post):\t%s\n' "$_deps"
+        [[ -n "$_odeps" ]] && printf '# OptionalDep(post):\t%s\n' "$_odeps"
+    } > "$_file"
+}
+
+_nhopkg_dep_name() {
+    local _entry="$1" _dir _name=""
+    for _dir in "${NHOPKG_LOCALSTATEDIR:-/var/nhopkg}"/repo/*/packages; do
+        [[ -d "$_dir" ]] || continue
+        if [[ -f "$_dir/$_entry" ]]; then
+            _name="$(grep -m1 '^# Name:' "$_dir/$_entry" 2>/dev/null | awk -F'\t' '{print $2}')"
+            [[ -n "$_name" ]] && break
+        fi
+    done
+    if [[ -z "$_name" ]]; then
+        _name="${_entry%-*-*}"
+    fi
+    printf '%s\n' "$_name"
+}
+
+resolve_dependencies() {
+    if [[ "$nodeps" == true ]]; then
+        log "Resolución de dependencias omitida (--nodeps)."
+        return 0
+    fi
+    if ! nhopkg_load_libs; then
+        log "Aviso: no se encontraron las librerías de nhopkg; se omite la resolución de dependencias."
+        return 0
+    fi
+    log "Resolviendo dependencias con nhopkg..."
+    local _depnhoid _outdir _rc
+    _depnhoid="$(mktemp)"
+    _outdir="$(mktemp -d)"
+    : > "$_outdir/required"
+    : > "$_outdir/optional"
+    write_dep_nhoid "$_depnhoid"
+    (
+        set +euo pipefail
+        ROOT_PKG_STATE_DIR="${NHOPKG_LOCALSTATEDIR:-/var/nhopkg}"
+        NHOPKG_TMPDIR="$(mktemp -d)"
+        SELF_PROVIDED_NAMES=("${PKG_PARTS[@]}")
+        SELF_PROVIDED_VERSION="${pkgver}-${pkgrel}"
+        RCASEPACKAGES=()
+        ORCASEPACKAGES=()
+        DCASEPACKAGES=()
+        _nhopkg_save_dep_queues() {
+            local _q
+            : > "$_outdir/required"
+            : > "$_outdir/optional"
+            for _q in "${RCASEPACKAGES[@]}"; do echo "$_q" >> "$_outdir/required"; done
+            for _q in "${ORCASEPACKAGES[@]}"; do echo "$_q" >> "$_outdir/optional"; done
+            rm -rf "${NHOPKG_TMPDIR}"
+        }
+        trap _nhopkg_save_dep_queues EXIT
+        dep_resolve_from_nhoid "$_depnhoid" build || exit 1
+        dep_resolve_from_nhoid "$_depnhoid" optional_build
+        dep_resolve_from_nhoid "$_depnhoid" required || exit 1
+        dep_resolve_from_nhoid "$_depnhoid" optional
+    )
+    _rc=$?
+    rm -f "$_depnhoid"
+    if (( _rc != 0 )); then
+        rm -rf "$_outdir"
+        error "No se pudieron resolver todas las dependencias."
+    fi
+    local -a _need=() _opt=() _names=()
+    mapfile -t _need < "$_outdir/required"
+    mapfile -t _opt < "$_outdir/optional"
+    rm -rf "$_outdir"
+    if (( ${#_opt[@]} > 0 )); then
+        log "Dependencias opcionales disponibles en repositorios (no se instalan): ${_opt[*]}"
+    fi
+    if (( ${#_need[@]} == 0 )); then
+        log "Dependencias satisfechas."
+        return 0
+    fi
+    log "Dependencias faltantes: ${_need[*]}"
+    local _install_ok=true
+    if [[ "$noconfirm" != true ]]; then
+        local _ans=""
+        read -r -p "¿Instalar dependencias faltantes con nhopkg? [s/N] " _ans || true
+        case "$_ans" in
+            s|S|si|sí|Si|Sí|y|Y|yes|YES) ;;
+            *) _install_ok=false ;;
+        esac
+    fi
+    if [[ "$_install_ok" != true ]]; then
+        error "Faltan dependencias: ${_need[*]}"
+    fi
+    command -v nhopkg >/dev/null 2>&1 || error "No se encontró el comando nhopkg para instalar dependencias."
+    local -a _runner=()
+    if (( EUID != 0 )); then
+        if command -v sudo >/dev/null 2>&1; then
+            _runner=(sudo)
+        else
+            error "Se necesitan permisos de root para instalar dependencias con nhopkg."
+        fi
+    fi
+    local _entry _nm
+    for _entry in "${_need[@]}"; do
+        _nm="$(_nhopkg_dep_name "$_entry")"
+        [[ -n "$_nm" ]] && _names+=("$_nm")
+    done
+    log "Instalando dependencias con nhopkg: ${_names[*]}"
+    for _nm in "${_names[@]}"; do
+        "${_runner[@]}" nhopkg -R -S "$_nm" || error "nhopkg falló al instalar la dependencia: $_nm"
+    done
+    log "Dependencias instaladas."
+}
+
+#############################################
+# Paquetes (.PKGINFO/.BUILDINFO/.MTREE y .nho)
+#############################################
+run_package_function() {
+    local _part="$1" _func="$2" _dir="$3" _meta="$4"
+    (
+        export srcdir="$SRCDIR"
+        export pkgdir="$_dir"
+        export startdir="$PWD"
+        export pkgbase="${pkgbase:-${PKG_PARTS[0]}}"
+        if [[ -n "$_part" ]]; then
+            pkgname="$_part"
+        fi
+        cd "$pkg_context"
+        "$_func"
+        _metadata_dump "$_meta"
+    )
+}
+
+_write_nho_hook() {
+    local _out="$1" _nho_fn="$2" _arch_fn="$3" _inst="${4:-}"
+    local _src="" _body=""
+    if [[ -n "$_inst" ]]; then
+        if [[ -f "$_inst" ]]; then
+            _src="$_inst"
+        elif [[ -f "$workdir/$_inst" ]]; then
+            _src="$workdir/$_inst"
+        elif [[ -f "$PWD/$_inst" ]]; then
+            _src="$PWD/$_inst"
+        fi
+    fi
+    if [[ -n "$_src" ]]; then
+        _body="$(NH_FN="$_arch_fn" awk '
+            BEGIN { fn = ENVIRON["NH_FN"] }
+            $0 ~ "^" fn "[[:space:]]*\\(\\)[[:space:]]*\\{" { grab = 1; next }
+            grab && /^}/ { exit }
+            grab { print }
+        ' "$_src" 2>/dev/null || true)"
+    fi
+    {
+        printf '%s() {\n' "$_nho_fn"
+        if [[ -n "$_body" ]]; then
+            printf '%s\n' "$_body"
+        else
+            printf '\tnoemptyfuncs\n'
+        fi
+        printf '}\n\n'
+    } >> "$_out"
+}
+
+make_nho_package() {
+    local _pkg="$1" _dir="$2"
+    [[ "$nhonho" == true ]] || return 0
+    [[ "$noarchive" == true ]] && return 0
+
+    local _desc="${M_PKGDESC:-${pkgdesc:-}}"
+    local _arch_pkg="$CARCH"
+    local _a _g _d _lic _od _os _size_kb _tmp _sha _outname
+    if declare -p arch >/dev/null 2>&1; then
+        for _a in "${arch[@]}"; do
+            case "$_a" in
+                any|noarch) _arch_pkg="any" ;;
+            esac
+        done
+    fi
+    _os="$(uname -s | awk '{print tolower($1)}')"
+    _size_kb=$(( $(du -sk "$_dir" 2>/dev/null | cut -f1 || echo 0) ))
+    _tmp="$(mktemp -d)"
+
+    # Contenido del paquete, sin los metadatos de Arch Linux
+    if ! tar -C "$_dir" --exclude='./.PKGINFO' --exclude='./.BUILDINFO' --exclude='./.MTREE' -c -p . 2>/dev/null | zstd -q -o "$_tmp/data.tar.zst"; then
+        rm -rf "$_tmp"
+        error "No se pudo comprimir el contenido del paquete $_pkg para .nho."
+    fi
+    _sha="$(cd "$_tmp" && sha256sum data.tar.zst)"
+
+    # Generar el nhoid binario
+    _lic="$(_join_nonempty "${M_LICENSE[@]}")"
+    {
+        _nhoid_header "$_pkg"
+        [[ -n "$_lic" ]] && printf '# License:\t%s\n' "$_lic"
+        for _g in "${M_GROUPS[@]}"; do
+            [[ -n "$_g" ]] && printf '# Group:\t%s\n' "$_g"
+        done
+        printf '# Repository:\textra\n'
+        printf '# Arch:\t%s\n' "$_arch_pkg"
+        printf '# OS:\t%s\n' "$_os"
+        printf '# Installed-Size:\t%s KB\n' "$_size_kb"
+        printf '# Build-Duration:\t0 min\n'
+        printf '# Build-Date:\t%s\n' "$BUILDDATE"
+        printf '# Build-Host:\t%s\n' "$(uname -n)"
+        [[ -n "${url:-}" ]] && printf '# Url:\t%s\n' "$url"
+        printf '# Description:\t%s\n' "$_desc"
+        printf '# SHA256:\t%s\n' "$_sha"
+        for _d in "${M_DEPENDS[@]}"; do [[ -n "$_d" ]] && printf '# Dep(post):\t%s\n' "$_d"; done
+        for _d in "${M_OPTDEPENDS[@]}"; do
+            _od="${_d%%:*}"
+            [[ -n "$_od" ]] && printf '# OptionalDep(post):\t%s\n' "$_od"
+        done
+        for _d in "${M_PROVIDES[@]}"; do [[ -n "$_d" ]] && printf '# Provides:\t%s\n' "$_d"; done
+        for _d in "${M_CONFLICTS[@]}"; do [[ -n "$_d" ]] && printf '# Conflicts:\t%s\n' "$_d"; done
+        for _d in "${M_REPLACES[@]}"; do [[ -n "$_d" ]] && printf '# Replaces:\t%s\n' "$_d"; done
+        for _d in "${M_BACKUP[@]}"; do [[ -n "$_d" ]] && printf '# Backup:\t%s\n' "$_d"; done
+        printf '\n'
+    } > "$_tmp/nhoid"
+    _write_nho_hook "$_tmp/nhoid" "npostinstall" "post_install" "${M_INSTALL:-}"
+    _write_nho_hook "$_tmp/nhoid" "npostremove" "post_remove" "${M_INSTALL:-}"
+
+    _outname="${_pkg}-${pkgver}-${pkgrel}.${_os}-${_arch_pkg}.nho"
+    (cd "$_tmp" && tar -cf - nhoid data.tar.zst > "$workdir/$_outname") || {
+        rm -rf "$_tmp"
+        error "No se pudo crear el paquete nhopkg $_outname."
+    }
+    rm -rf "$_tmp"
+    log "${GREEN}¡Paquete nhopkg creado con éxito!${NC} -> $_outname"
+}
+
+finalize_package() {
+    local _pkg="$1" _dir="$2" _meta="$3"
+    reset_meta
+    source "$_meta"
+    local _pkgbase="${pkgbase:-${PKG_PARTS[0]:-${_pkg}}}"
+    local _desc="${M_PKGDESC:-${pkgdesc:-}}"
+    local _size _d
+    _size="$(du -sb "$_dir" 2>/dev/null | cut -f1 || echo 0)"
+    log "Generando metadatos para $_pkg (.PKGINFO, .BUILDINFO, .MTREE)..."
+    {
+        printf '# Generated by %s\n' "$(basename "$0")"
+        printf 'pkgname = %s\n' "$_pkg"
+        printf 'pkgbase = %s\n' "$_pkgbase"
+        printf 'xdata = pkgtype=pkg\n'
+        printf 'pkgver = %s-%s\n' "$pkgver" "$pkgrel"
+        printf 'pkgdesc = %s\n' "$_desc"
+        printf 'url = %s\n' "${url:-}"
+        printf 'builddate = %s\n' "$BUILDDATE"
+        printf 'packager = %s\n' "${packager:-$(whoami)}"
+        printf 'size = %s\n' "$_size"
+        printf 'arch = %s\n' "$CARCH"
+        for _d in "${M_LICENSE[@]}"; do [[ -n "$_d" ]] && printf 'license = %s\n' "$_d"; done
+        for _d in "${M_GROUPS[@]}"; do [[ -n "$_d" ]] && printf 'group = %s\n' "$_d"; done
+        for _d in "${M_DEPENDS[@]}"; do [[ -n "$_d" ]] && printf 'depend = %s\n' "$_d"; done
+        for _d in "${M_OPTDEPENDS[@]}"; do [[ -n "$_d" ]] && printf 'optdepend = %s\n' "$_d"; done
+        if declare -p makedepends >/dev/null 2>&1; then
+            for _d in "${makedepends[@]}"; do [[ -n "$_d" ]] && printf 'makedepend = %s\n' "$_d"; done
+        fi
+        for _d in "${M_PROVIDES[@]}"; do [[ -n "$_d" ]] && printf 'provides = %s\n' "$_d"; done
+        for _d in "${M_CONFLICTS[@]}"; do [[ -n "$_d" ]] && printf 'conflicts = %s\n' "$_d"; done
+        for _d in "${M_REPLACES[@]}"; do [[ -n "$_d" ]] && printf 'replaces = %s\n' "$_d"; done
+    } > "$_dir/.PKGINFO"
+    {
+        printf 'format = 2\n'
+        printf 'pkgname = %s\n' "$_pkg"
+        printf 'pkgbase = %s\n' "$_pkgbase"
+        printf 'pkgver = %s-%s\n' "$pkgver" "$pkgrel"
+        printf 'pkgarch = %s\n' "$CARCH"
+        printf 'pkgbuild_sha256sum = %s\n' "$PKGBUILDSHA256"
+        printf 'packager = %s\n' "${packager:-$(whoami)}"
+        printf 'builddate = %s\n' "$BUILDDATE"
+        printf 'builddir = %s\n' "$workdir"
+        printf 'startdir = %s\n' "$workdir"
+        printf 'buildtool = %s\n' "$(basename "$0")"
+        printf 'buildtoolver = %s\n' "$ver"
+        for _d in "${BUILDENV[@]}"; do [[ -n "$_d" ]] && printf 'buildenv = %s\n' "$_d"; done
+        for _d in "${OPTIONS[@]}"; do [[ -n "$_d" ]] && printf 'options = %s\n' "$_d"; done
+    } > "$_dir/.BUILDINFO"
+    if command -v bsdtar >/dev/null 2>&1; then
+        (cd "$_dir" && bsdtar -czf .MTREE --format=mtree --options='!all,use-set,uid,gid,mode,time,size,sha256,link' . 2>/dev/null) || true
+    else
+        log "Advertencia: bsdtar no encontrado. El paquete no tendrá .MTREE."
+    fi
+    make_nho_package "$_pkg" "$_dir"
 }
 
 # Validar metadatos básicos
@@ -476,12 +775,13 @@ print_array_field "options" "OPTIONS"
 [[ -z ${pkgver:-} ]] && error "pkgver no definido."
 [[ -z ${pkgrel:-} ]] && error "pkgrel no definido."
 
-pkgfile="${pkgname}-${pkgver}-${pkgrel}-${CARCH}${PKGEXT}"
-
 # Limpiar entorno
 log "Limpiando directorios anteriores..."
 rm -rf "$SRCDIR" "$BUILDDIR" "$PKGDIR"
 mkdir -p "$SRCDIR" "$BUILDDIR" "$PKGDIR"
+
+# Resolver dependencias del PKGBUILD con las librerías de nhopkg
+resolve_dependencies
 
 # ============================
 # FUNCIÓN: verificar checksums
@@ -663,13 +963,7 @@ download_source() {
     # Descarga vía HTTPS
     if [[ "$url" == http*://* ]]; then
         log "Descargando: $url → $filename"
-        if command -v curl >/dev/null; then
-            curl -Lf -o "$SRCDIR/$filename" "$url"
-        elif command -v wget >/dev/null; then
-            wget -O "$SRCDIR/$filename" "$url"
-        else
-            error "Necesitas curl o wget para descargar."
-        fi
+        _download_to "$url" "$SRCDIR/$filename"
 	# Verificar checksum del archivo descargado (si aplica)
 	    verify_checksum "$SRCDIR/$filename" "$src"
     # Repositorios Git
@@ -849,233 +1143,77 @@ else
     log "No se definió build(), saltando compilación (posiblemente paquete binario precompìlado)."
 fi
 
-# Ejecutar package()
+# Ejecutar package() / package_<split>()
 pkg_context="$BUILDDIR"
 if ! declare -f build >/dev/null; then
     pkg_context="$SRCDIR"
 fi
 
-if [[ "$SPLITPACKAGE" != "" ]]; then
+if [[ -n "$SPLITPACKAGE" ]]; then
     log "Detectado paquete split: $SPLITPACKAGE"
-    
-    # Generar metadata base una vez (para .BUILDINFO)
-    log "Generando metadatos (.BUILDINFO)..."
-    generate_pkgbuild > "$PKGDIR/.BUILDINFO"
-    
-    # Función auxiliar para capturar metadata de un paquete
-    capture_pkg_metadata() {
-        local _pkgname="$1"
-        local _outfile="$2"
-        
-        # Ejecutar en subshell y capturar variables a archivo
-        # IMPORTANTE: usar () para crear subshell, no {} (que persiste en el shell actual)
-        (
-            arch-meson() { :; }; cd() { :; }; cp() { :; }; cmake() { :; }
-            diff(){ :; }; find(){ :; }; file(){ :; }; install() { :; }
-            make() { :; }; meson() { :; }; mkdir() { :; }; mv() { :; }
-            ln() { :; }; patch(){ :; }; rm() { :; }; strip() { :; }
-            _install_component() { :; }; _pick() { :; }
-            pkgdir="/tmp/pkgdir"; srcdir="/tmp/srcdir"; _archive="/tmp/archive"
-            startdir="/tmp/startdir"; file="/tmp/file"; builddir="/tmp/builddir"
-            "package_$_pkgname" 2>/dev/null
-            # Imprimir variables al final
-            echo "_pkgdesc='${pkgdesc:-}'"
-            if declare -p depends &>/dev/null 2>&1; then
-                declare -p depends | sed "s/declare -a depends=/_depends=(/"
-                echo ")"
-            fi
-            if declare -p optdepends &>/dev/null 2>&1; then
-                declare -p optdepends | sed "s/declare -a optdepends=/_optdepends=(/"
-                echo ")"
-            fi
-            if declare -p provides &>/dev/null 2>&1; then
-                declare -p provides | sed "s/declare -a provides=/_provides=(/"
-                echo ")"
-            fi
-            if declare -p conflicts &>/dev/null 2>&1; then
-                declare -p conflicts | sed "s/declare -a conflicts=/_conflicts=(/"
-                echo ")"
-            fi
-            if declare -p replaces &>/dev/null 2>&1; then
-                declare -p replaces | sed "s/declare -a replaces=/_replaces=(/"
-                echo ")"
-            fi
-            if declare -p license &>/dev/null 2>&1; then
-                declare -p license | sed "s/declare -a license=/_license=(/"
-                echo ")"
-            fi
-        ) > "$_outfile"
-    }
-    
-    # Ejecutar TODAS las funciones package_ en el mismo pkgdir
-    # (como hace makepkg real)
-    _base_pkg="${SPLITPACKAGE%% *}"
-    
-    # Primero, ejecutar el paquete base para organizar archivos con _pick()
-    log "Ejecutando package_$_base_pkg()..."
-    
-    # Capturar metadata del paquete base
-    _metafile=$(mktemp)
-    capture_pkg_metadata "$_base_pkg" "$_metafile"
-    
-    unset -v depends optdepends replaces conflicts provides install license
-    
-    # Ejecutar paquete base
-    (
-        export srcdir="$SRCDIR"
-        export pkgdir="$PKGDIR"
-        export startdir="$PWD"
-        export pkgname="$_base_pkg"
-        cd "$PKGDIR"
-        "package_$_base_pkg"
-    )
-    
-    # Crear directorio para el paquete base
-    _pkg_subdir="$PKGDIR/$_base_pkg"
-    mkdir -p "$_pkg_subdir"
-    
-    # Mover archivos del pkgdir al subdirectorio del paquete base
-    for _f in "$PKGDIR"/*; do
-        [[ -e "$_f" ]] || continue
-        _fname="$(basename "$_f")"
-        [[ "$_fname" == "$_base_pkg" ]] && continue
-        mv "$_f" "$_pkg_subdir/" 2>/dev/null || true
-    done
-    
-    # Generar .PKGINFO para el paquete base
-    log "Generando metadatos para $_base_pkg (.PKGINFO)..."
-    unset -v _pkgdesc _depends _optdepends _provides _conflicts _replaces _license
-    source "$_metafile" 2>/dev/null || true
-    declare -a _depends=() _optdepends=() _provides=() _conflicts=() _replaces=() _license=()
-    _pkg_size=$(du -sb "$_pkg_subdir" 2>/dev/null | cut -f1 || echo 0)
-    cat > "$_pkg_subdir/.PKGINFO" <<EOF
-# Generated by $(basename $0)
-pkgname = $_base_pkg
-pkgbase = ${pkgbase:-$pkgname}
-xdata = pkgtype=pkg
-pkgver = $pkgver-$pkgrel
-pkgdesc = ${_pkgdesc:-${pkgdesc:-}}
-url = $url
-builddate = $BUILDDATE
-packager = ${packager:-$(whoami)}
-size = $_pkg_size
-arch = $CARCH
-EOF
-    [[ "${#_depends[@]}" -gt 0 ]] && for d in "${_depends[@]}"; do echo "depend = $d"; done >> "$_pkg_subdir/.PKGINFO"
-    [[ "${#_optdepends[@]}" -gt 0 ]] && for d in "${_optdepends[@]}"; do echo "optdepend = $d"; done >> "$_pkg_subdir/.PKGINFO"
-    [[ "${#_provides[@]}" -gt 0 ]] && for d in "${_provides[@]}"; do echo "provides = $d"; done >> "$_pkg_subdir/.PKGINFO"
-    [[ "${#_conflicts[@]}" -gt 0 ]] && for d in "${_conflicts[@]}"; do echo "conflicts = $d"; done >> "$_pkg_subdir/.PKGINFO"
-    [[ "${#_replaces[@]}" -gt 0 ]] && for d in "${_replaces[@]}"; do echo "replaces = $d"; done >> "$_pkg_subdir/.PKGINFO"
-    [[ "${#_license[@]}" -gt 0 ]] && for d in "${_license[@]}"; do echo "license = $d"; done >> "$_pkg_subdir/.PKGINFO"
-    rm -f "$_metafile"
-    command -v bsdtar >/dev/null && (cd "$_pkg_subdir" && bsdtar -czf .MTREE --format=mtree --options='!all,use-set,uid,gid,mode,time,size,sha256,link' . 2>/dev/null)
-    cp "$PKGDIR/.BUILDINFO" "$_pkg_subdir/.BUILDINFO" 2>/dev/null || true
-    
-    # Ahora ejecutar cada subpaquete
-    for _pkg in $SPLITPACKAGE; do
-        [[ "$_pkg" == "$_base_pkg" ]] && continue
-        
-        log "Ejecutando package_$_pkg()..."
-        
-        # Capturar metadata
-        _metafile=$(mktemp)
-        capture_pkg_metadata "$_pkg" "$_metafile"
-        
-        # Limpiar variables
-        unset -v depends optdepends replaces conflicts provides install license
-        
-        # Crear directorio para el subpaquete
-        _pkg_subdir="$PKGDIR/$_pkg"
-        mkdir -p "$_pkg_subdir"
-        
-        # Los subpaquetes reciben los archivos organizados por _pick()
-        # _pick() crea subdirectorios basados en el nombre del subpaquete (ej: afc, smb)
-        _pkg_suffix="${_pkg#$_base_pkg-}"
-        if [[ -d "$SRCDIR/$_base_pkg/$_pkg_suffix" ]]; then
-            cp -a "$SRCDIR/$_base_pkg/$_pkg_suffix/." "$_pkg_subdir/" 2>/dev/null || true
-        fi
-        
-        # Generar .PKGINFO
-        log "Generando metadatos para $_pkg (.PKGINFO)..."
-        unset -v _pkgdesc _depends _optdepends _provides _conflicts _replaces _license
-        source "$_metafile" 2>/dev/null || true
-        declare -a _depends=() _optdepends=() _provides=() _conflicts=() _replaces=() _license=()
-        _pkg_size=$(du -sb "$_pkg_subdir" 2>/dev/null | cut -f1 || echo 0)
-        cat > "$_pkg_subdir/.PKGINFO" <<EOF
-# Generated by $(basename $0)
-pkgname = $_pkg
-pkgbase = ${pkgbase:-$pkgname}
-xdata = pkgtype=pkg
-pkgver = $pkgver-$pkgrel
-pkgdesc = ${_pkgdesc:-${pkgdesc:-}}
-url = $url
-builddate = $BUILDDATE
-packager = ${packager:-$(whoami)}
-size = $_pkg_size
-arch = $CARCH
-EOF
-        [[ "${#_depends[@]}" -gt 0 ]] && for d in "${_depends[@]}"; do echo "depend = $d"; done >> "$_pkg_subdir/.PKGINFO"
-        [[ "${#_optdepends[@]}" -gt 0 ]] && for d in "${_optdepends[@]}"; do echo "optdepend = $d"; done >> "$_pkg_subdir/.PKGINFO"
-        [[ "${#_provides[@]}" -gt 0 ]] && for d in "${_provides[@]}"; do echo "provides = $d"; done >> "$_pkg_subdir/.PKGINFO"
-        [[ "${#_conflicts[@]}" -gt 0 ]] && for d in "${_conflicts[@]}"; do echo "conflicts = $d"; done >> "$_pkg_subdir/.PKGINFO"
-        [[ "${#_replaces[@]}" -gt 0 ]] && for d in "${_replaces[@]}"; do echo "replaces = $d"; done >> "$_pkg_subdir/.PKGINFO"
-        [[ "${#_license[@]}" -gt 0 ]] && for d in "${_license[@]}"; do echo "license = $d"; done >> "$_pkg_subdir/.PKGINFO"
-        rm -f "$_metafile"
-        command -v bsdtar >/dev/null && (cd "$_pkg_subdir" && bsdtar -czf .MTREE --format=mtree --options='!all,use-set,uid,gid,mode,time,size,sha256,link' . 2>/dev/null)
-        cp "$PKGDIR/.BUILDINFO" "$_pkg_subdir/.BUILDINFO" 2>/dev/null || true
-    done
 else
-    # Paquete simple (no split)
-    if declare -f package >/dev/null; then
-        log "Ejecutando package()..."
-        (
-            export srcdir="$SRCDIR"
-            export pkgdir="$PKGDIR"
-            export startdir="$PWD"
-            cd "$pkg_context"
-            package
-        )
-    else
-        error "Función package() no definida en PKGBUILD."
-    fi
-
-    # Metadatos mínimos (formato compatible con pacman, sin makedepends)
-    log "Generando metadatos (.PKGINFO)..."
-    generate_pkginfo > "$PKGDIR/.PKGINFO"
-    log "Generando metadatos (.BUILDINFO)..."
-    generate_pkgbuild > "$PKGDIR/.BUILDINFO"
-
-    # .MTREE (mejor compatibilidad con pacman)
-    if command -v bsdtar >/dev/null; then
-        log "Generando .MTREE..."
-        (cd "$PKGDIR" && bsdtar -czf .MTREE --format=mtree --options='!all,use-set,uid,gid,mode,time,size,sha256,link' . 2>/dev/null)
-    else
-        log "Advertencia: bsdtar no encontrado. El paquete no tendrá .MTREE."
-    fi
+    log "Paquete simple: ${PKG_PARTS[0]:-${pkgname:-}}"
 fi
+
+for _part in "${PKG_PARTS[@]}"; do
+    if [[ -n "$SPLITPACKAGE" ]]; then
+        _pkg_dir="$PKGDIR/$_part"
+    else
+        _pkg_dir="$PKGDIR"
+    fi
+    mkdir -p "$_pkg_dir"
+
+    if declare -F "package_$_part" >/dev/null 2>&1; then
+        _pkg_func="package_$_part"
+    elif declare -F package >/dev/null 2>&1; then
+        _pkg_func="package"
+    else
+        error "Función package() o package_$_part() no definida en PKGBUILD."
+    fi
+    log "Ejecutando ${_pkg_func}()..."
+    _meta_file="$(mktemp)"
+    run_package_function "$_part" "$_pkg_func" "$_pkg_dir" "$_meta_file" \
+        || { rm -f "$_meta_file"; error "Falló ${_pkg_func}()."; }
+
+    # Respaldo para _pick(): archivos organizados en srcdir/<base>/<sufijo>
+    if [[ -n "$SPLITPACKAGE" && "$_part" != "${PKG_PARTS[0]}" ]]; then
+        _pkg_suffix="${_part#"${PKG_PARTS[0]}"-}"
+        if [[ -d "$SRCDIR/${PKG_PARTS[0]}/$_pkg_suffix" ]]; then
+            cp -a "$SRCDIR/${PKG_PARTS[0]}/$_pkg_suffix/." "$_pkg_dir/" 2>/dev/null || true
+        fi
+    fi
+
+    finalize_package "$_part" "$_pkg_dir" "$_meta_file"
+    rm -f "$_meta_file"
+done
 
 if [[ "$noarchive" == true ]]; then
     log "Opción --noarchive activada: se omite la creación del paquete."
-    log "${GREEN}Build completado sin generar .pkg.tar.zst${NC}"
+    log "${GREEN}Build completado sin generar paquetes${NC}"
     exit 0
 fi
 
-# Empaquetar
-log "Creando paquete: $pkgfile"
-if command -v bsdtar >/dev/null; then
-    ( cd "$PKGDIR" && \
-      find . -mindepth 1 -maxdepth 1 -printf '%P\0' | \
-      bsdtar -c --zstd -f "$workdir/$pkgfile" --null -T - ) || {
-        log "Error: falló bsdtar"
-        exit 1
-    }
-else
-    ( cd "$PKGDIR" && \
-      find . -mindepth 1 -maxdepth 1 -printf '%P\0' | \
-      tar -c --null -T - | zstd -o "$workdir/$pkgfile" ) || {
-        log "Error: falló tar + zstd"
-        exit 1
-    }
-fi
+# Empaquetar (un paquete Arch por cada nombre en paquetes split)
+create_arch_package() {
+    local _name="$1" _dir="$2"
+    local _out="$workdir/${_name}-${pkgver}-${pkgrel}-${CARCH}${PKGEXT}"
+    log "Creando paquete: $(basename "$_out")"
+    if command -v bsdtar >/dev/null; then
+        ( cd "$_dir" && \
+          find . -mindepth 1 -maxdepth 1 -printf '%P\0' | \
+          bsdtar -c --zstd -f "$_out" --null -T - ) || error "Falló bsdtar al crear $(basename "$_out")"
+    else
+        ( cd "$_dir" && \
+          find . -mindepth 1 -maxdepth 1 -printf '%P\0' | \
+          tar -c --null -T - | zstd -o "$_out" ) || error "Falló tar + zstd al crear $(basename "$_out")"
+    fi
+    log "${GREEN}¡Paquete creado con éxito!${NC} -> $(basename "$_out")"
+}
 
-log "${GREEN}¡Paquete creado con éxito!${NC} -> $pkgfile"
+if [[ -n "$SPLITPACKAGE" ]]; then
+    for _part in "${PKG_PARTS[@]}"; do
+        create_arch_package "$_part" "$PKGDIR/$_part"
+    done
+else
+    create_arch_package "${PKG_PARTS[0]}" "$PKGDIR"
+fi
